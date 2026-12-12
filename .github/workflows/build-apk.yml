@@ -2,10 +2,17 @@ name: Build APK
 
 on:
   workflow_dispatch:
+    inputs:
+      notas:
+        description: O que mudou nesta versão (aparece no app)
+        required: false
+        default: Melhorias e correções
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -22,8 +29,9 @@ jobs:
         run: |
           mkdir www
           cp index.html www/index.html
+          sed -i "s/__BUILD__/${{ github.run_number }}/g" www/index.html
           npm init -y
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
           cat > capacitor.config.json <<'EOF'
           {
             "appId": "com.entregas.pokemongo",
@@ -35,14 +43,147 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Gerar APK
-        working-directory: android
+      - name: Permissoes e icone
         run: |
+          sed -i 's|<application|<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application|' android/app/src/main/AndroidManifest.xml
+          pip install pillow
+          python3 - <<'EOF'
+          from PIL import Image
+          im = Image.open('icon.png').convert('RGBA')
+          sizes = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          for d, s in sizes.items():
+              p = 'android/app/src/main/res/mipmap-' + d
+              for n in ('ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png'):
+                  im.resize((s, s), Image.LANCZOS).save(p + '/' + n)
+          EOF
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+
+      - name: Instalador de atualizacao
+        run: |
+          D=android/app/src/main/java/com/entregas/pokemongo
+          mkdir -p android/app/src/main/res/xml
+          cat > android/app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <external-path name="my_images" path="." />
+              <cache-path name="my_cache_images" path="." />
+              <files-path name="my_files" path="." />
+          </paths>
+          EOF
+          cat > $D/MainActivity.java <<'EOF'
+          package com.entregas.pokemongo;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(ApkUpdaterPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
+          cat > $D/ApkUpdaterPlugin.java <<'EOF'
+          package com.entregas.pokemongo;
+
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.Settings;
+          import androidx.core.content.FileProvider;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+
+          @CapacitorPlugin(name = "ApkUpdater")
+          public class ApkUpdaterPlugin extends Plugin {
+              @PluginMethod
+              public void install(final PluginCall call) {
+                  final String url = call.getString("url");
+                  if (url == null) {
+                      call.reject("url");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 26 && !getContext().getPackageManager().canRequestPackageInstalls()) {
+                      Intent s = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getContext().getPackageName()));
+                      s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(s);
+                      call.reject("permission");
+                      return;
+                  }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              File f = new File(getContext().getCacheDir(), "update.apk");
+                              HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                              c.setInstanceFollowRedirects(true);
+                              long total = c.getContentLength();
+                              InputStream in = c.getInputStream();
+                              FileOutputStream out = new FileOutputStream(f);
+                              byte[] b = new byte[8192];
+                              int n;
+                              long done = 0;
+                              int last = -1;
+                              while ((n = in.read(b)) > 0) {
+                                  out.write(b, 0, n);
+                                  done += n;
+                                  if (total > 0) {
+                                      int p = (int) (done * 100 / total);
+                                      if (p != last) {
+                                          last = p;
+                                          JSObject o = new JSObject();
+                                          o.put("percent", p);
+                                          notifyListeners("progress", o);
+                                      }
+                                  }
+                              }
+                              out.close();
+                              in.close();
+                              Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+                              Intent i = new Intent(Intent.ACTION_VIEW);
+                              i.setDataAndType(uri, "application/vnd.android.package-archive");
+                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                              getContext().startActivity(i);
+                              call.resolve();
+                          } catch (Exception e) {
+                              call.reject(String.valueOf(e.getMessage()));
+                          }
+                      }
+                  }).start();
+              }
+          }
+          EOF
+
+      - name: Usar chave fixa de assinatura
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KS" ]; then echo "Faltou o segredo DEBUG_KEYSTORE_B64"; exit 1; fi
+          mkdir -p ~/.android
+          echo "$KS" | base64 -d > ~/.android/debug.keystore
+
+      - name: Gerar APK
+        run: |
+          cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk entregas-pokemon-go.apk
 
-      - name: Enviar APK
-        uses: actions/upload-artifact@v4
+      - name: Publicar versao
+        uses: softprops/action-gh-release@v2
         with:
-          name: entregas-pokemon-go-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          tag_name: v${{ github.run_number }}
+          name: Versão ${{ github.run_number }}
+          body: ${{ inputs.notas }}
+          files: entregas-pokemon-go.apk
+          make_latest: true
